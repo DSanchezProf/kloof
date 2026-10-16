@@ -1,0 +1,5 @@
+project_id = "northwind-rentals"
+[functions.create-booking]
+  verify_jwt = false
+[functions.payment-webhook]
+  verify_jwt = false

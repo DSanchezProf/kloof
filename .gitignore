@@ -1,0 +1,22 @@
+node_modules
+dist
+*.log
+
+# local config holds a real target + keys — NEVER commit it
+kloof.config.json
+kloof.config.json
+.env
+.env.*
+
+# signing / private keys — never commit
+*.pem
+*.p8
+*.key
+
+# scan outputs may contain client findings — never commit
+report.json
+full.json
+tw.json
+tw2.json
+*.report.json
+.kloof/

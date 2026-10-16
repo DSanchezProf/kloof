@@ -1,0 +1,17 @@
+{
+  "authorized": false,
+  "targetLabel": "my-app-staging",
+  "isProduction": false,
+  "database": {
+    "connectionString": "postgres://postgres:PASSWORD@db.<ref>.supabase.co:5432/postgres",
+    "comment": "A read-only introspection role is enough for the SQL checks."
+  },
+  "rest": {
+    "projectUrl": "https://<ref>.supabase.co",
+    "anonKey": "<anon/publishable key — safe, it's public>",
+    "tenantAJwt": "<a signed-in test user A JWT>",
+    "tenantBJwt": "<a signed-in test user B JWT>",
+    "allowWriteProbes": false,
+    "_comment_allowWriteProbes": "RoE write-test opt-in. Leave false unless you have written authorization; true enables non-destructive anon write-attempt probes (S10) and future write-side IDOR checks."
+  }
+}

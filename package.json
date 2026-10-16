@@ -1,0 +1,25 @@
+{
+  "name": "kloof",
+  "version": "0.1.0",
+  "description": "Kloof — security evidence battery for Supabase (Postgres, RLS, Storage, Edge Functions).",
+  "type": "module",
+  "bin": {
+    "kloof": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/cli.ts",
+    "connect-scan": "tsx src/cli.ts connect-scan"
+  },
+  "dependencies": {
+    "pg": "^8.11.0",
+    "pgsql-ast-parser": "^12.0.2"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/pg": "^8.11.0",
+    "tsx": "^4.7.0",
+    "typescript": "^5.4.0"
+  },
+  "license": "AGPL-3.0-or-later"
+}
