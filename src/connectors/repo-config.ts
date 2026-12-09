@@ -178,6 +178,30 @@ function checkWriteWithCheck(f: SqlFacts): CheckResult {
   return { ...meta, status: 'fail', detail: `static (parsed): ${parts.join('; ')}`, evidence: { offending, review } };
 }
 
+// T32 — dynamic SQL in plpgsql function bodies is parameterized/escaped (no injection).
+// Fires on EXECUTE sites that concatenate (||) un-escaped values or use format() with %s.
+// Safe sites (literal EXECUTE, %I/%L, quote_ident/quote_literal) PASS; none at all → N/A.
+function checkDynamicSql(f: SqlFacts): CheckResult {
+  const meta = {
+    id: 'T32', title: 'Dynamic SQL in functions is parameterized/escaped',
+    ciGating: true, tier: 'config' as const, severity: 'high' as const,
+    owasp: 'A03', asvs: 'V5.3', soc2: 'CC6.1',
+  };
+  if (f.dynamicSql.length === 0) {
+    return { ...meta, status: 'na', detail: `static (parsed): no dynamic SQL (EXECUTE) found in function bodies — ${coverage(f)}` };
+  }
+  const unsafe = f.dynamicSql.filter((d) => !d.safe);
+  if (unsafe.length === 0) {
+    return { ...meta, status: 'pass', detail: `static (parsed/heuristic): ${f.dynamicSql.length} dynamic-SQL EXECUTE site(s), all literal or %I/%L/quote_*()-escaped — ${coverage(f)}` };
+  }
+  const items = unsafe.map((d) => `${d.fn} [${d.reason}]: "${d.snippet}"`);
+  return {
+    ...meta, status: 'fail',
+    detail: `static (parsed/heuristic): un-escaped dynamic SQL — SQL-injection risk in SECURITY DEFINER/plpgsql bodies: ${items.join('; ')}. Fix with a parameterized EXECUTE ... USING, or format() with %I (identifiers) and %L (literals). — ${coverage(f)}`,
+    evidence: items,
+  };
+}
+
 function checkAuthUsersExposed(f: SqlFacts): CheckResult {
   const meta = {
     id: 'T19', title: 'auth.users not exposed',
@@ -342,6 +366,7 @@ export async function analyzeRepo(dir: string): Promise<CheckResult[]> {
   results.push(checkAuthUsersExposed(facts));      // T19 critical
   results.push(await checkClientSecretExposure(dir)); // T25 critical
   results.push(checkDefinerSearchPath(facts));     // T1  high
+  results.push(checkDynamicSql(facts));            // T32 high (dynamic-SQL injection)
   results.push(checkStorageBucketsPrivate(facts)); // T3  high
   results.push(checkWriteWithCheck(facts));         // T24 high
   results.push(checkUnconditionalPolicy(facts));    // T23 medium

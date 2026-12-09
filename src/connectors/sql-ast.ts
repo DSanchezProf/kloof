@@ -56,6 +56,11 @@ export interface DefaultPrivFact { grantee: Grantee; granteeRaw: string; privile
 export interface FunctionFact { name: string; securityDefiner: boolean; hasSearchPath: boolean; }
 export interface AuthUsersExposure { via: string; }
 
+// Dynamic SQL (EXECUTE ...) found inside a plpgsql function body, classified safe/unsafe.
+export interface DynamicSqlFact { fn: string; snippet: string; safe: boolean; reason: string; }
+// A storage.buckets row with its upload constraints (for ST-2 upload hardening).
+export interface BucketFact { id: string; isPublic: boolean; allowedMime: string[] | null; fileSizeLimit: number | null; }
+
 export interface SqlFacts {
   tables: Set<string>;                 // bare lowercase names, public schema only
   tableDisplay: Map<string, string>;   // bare -> display name
@@ -75,6 +80,8 @@ export interface SqlFacts {
   publicBuckets: string[];             // storage bucket ids set public=true
   sawStorageBuckets: boolean;          // any storage.buckets INSERT/UPDATE seen at all
   authUsersExposed: AuthUsersExposure[];
+  dynamicSql: DynamicSqlFact[];        // EXECUTE ... in plpgsql bodies, classified safe/unsafe (T32)
+  buckets: BucketFact[];               // every storage.buckets INSERT with upload constraints (ST-2)
   // coverage / honesty
   statementCount: number;
   parsedCount: number;
@@ -380,6 +387,40 @@ function fbDefaultPrivs(clean: string, facts: SqlFacts): boolean {
   return true;
 }
 
+// Detect dynamic SQL (EXECUTE ...) inside a function body and classify it safe/unsafe (T32).
+// Safe: literal-only EXECUTE, format() using only %I/%L, or quote_ident()/quote_literal()
+// escaping. Unsafe: format() with %s, or string concatenation (||) into EXECUTE without a
+// quote_*() wrapper. Pure heuristic on an already-isolated statement — reports the snippet;
+// the fix is a parameterized `USING`, %I/%L in format(), or quote_ident/quote_literal().
+// EXECUTE FUNCTION / EXECUTE PROCEDURE is trigger syntax, not dynamic SQL, and is skipped.
+function scanDynamicSql(clean: string, fnName: string, facts: SqlFacts): void {
+  const re = /\bexecute\b/gi;
+  let m: RegExpExecArray | null;
+  const seen = new Set<string>();
+  while ((m = re.exec(clean)) !== null) {
+    const after = clean.slice(m.index + m[0].length);
+    if (/^\s+(function|procedure)\b/i.test(after)) continue; // trigger syntax, not dynamic SQL
+    const stop = after.search(/;|\binto\b|\busing\b/i);       // end of the executed expression
+    const win = (stop >= 0 ? after.slice(0, stop) : after.slice(0, 240)).trim();
+    if (!win) continue;
+    const key = `${fnName}:${win.slice(0, 60)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const hasConcat = /\|\|/.test(win);
+    const hasQuoteEsc = /\bquote_ident\s*\(|\bquote_literal\s*\(|\bquote_nullable\s*\(/i.test(win);
+    const fmt = win.match(/\bformat\s*\(\s*('(?:[^']|'')*')/i);
+    const fmtHasPctS = fmt ? /%s/i.test(fmt[1]) : false;
+
+    let safe = true;
+    let reason = 'literal, or %I/%L/quote_*()-escaped dynamic SQL';
+    if (fmtHasPctS) { safe = false; reason = 'format() uses %s — use %I for identifiers and %L for literals'; }
+    else if (hasConcat && !hasQuoteEsc) { safe = false; reason = 'string concatenation (||) into EXECUTE without quote_ident/quote_literal'; }
+
+    facts.dynamicSql.push({ fn: fnName, snippet: win.replace(/\s+/g, ' ').slice(0, 100), safe, reason });
+  }
+}
+
 function fbFunction(clean: string, facts: SqlFacts): boolean {
   const m = clean.match(new RegExp(`^\\s*create\\s+(?:or\\s+replace\\s+)?function\\s+(${IDENT})`, 'i'));
   if (!m) return false;
@@ -389,6 +430,7 @@ function fbFunction(clean: string, facts: SqlFacts): boolean {
     securityDefiner: /\bsecurity\s+definer\b/i.test(clean),
     hasSearchPath: /\bset\s+search_path\b/i.test(clean),
   });
+  scanDynamicSql(clean, name, facts);
   return true;
 }
 
@@ -413,23 +455,79 @@ function fbPublication(clean: string, facts: SqlFacts): boolean {
   return matched;
 }
 
+// Split a comma list at top level, respecting '...' SQL strings ('' escape) and
+// {...} / [...] / (...) groups — so an array literal or a nested call is one element.
+function splitTopLevel(s: string): string[] {
+  const out: string[] = []; let buf = ''; let i = 0; const n = s.length; let depth = 0;
+  while (i < n) {
+    const c = s[i];
+    if (c === "'") {
+      buf += c; i++;
+      while (i < n) { buf += s[i]; if (s[i] === "'") { if (s[i + 1] === "'") { buf += s[i + 1]; i += 2; continue; } i++; break; } i++; }
+      continue;
+    }
+    if (c === '{' || c === '[' || c === '(') { depth++; buf += c; i++; continue; }
+    if (c === '}' || c === ']' || c === ')') { depth--; buf += c; i++; continue; }
+    if (c === ',' && depth === 0) { out.push(buf.trim()); buf = ''; i++; continue; }
+    buf += c; i++;
+  }
+  if (buf.trim()) out.push(buf.trim());
+  return out;
+}
+
+// Parse a mime-type value as either ARRAY['a','b'] or a Postgres array literal '{a,b}'.
+// Returns null when the value is NULL or cannot be parsed (ST-2 treats null as "confirm").
+function parseMimeArray(val: string): string[] | null {
+  const arr = val.match(/\barray\s*\[([^\]]*)\]/i);
+  if (arr) return arr[1].split(',').map((s) => s.trim().replace(/^'|'$/g, '').replace(/^"|"$/g, '')).filter(Boolean);
+  const br = val.match(/'\{([^}]*)\}'/);
+  if (br) return br[1].split(',').map((s) => s.trim().replace(/^"|"$/g, '')).filter(Boolean);
+  return null;
+}
+
 function fbBuckets(clean: string, facts: SqlFacts): boolean {
   if (!/\bstorage\.buckets\b/i.test(clean)) return false;
   const isInsert = /^\s*insert\s+into\s+storage\.buckets/i.test(clean);
   const isUpdate = /^\s*update\s+storage\.buckets/i.test(clean);
   if (!isInsert && !isUpdate) return false;
   facts.sawStorageBuckets = true;
-  let setsPublicTrue = false;
+
   if (isInsert) {
-    setsPublicTrue = /\(\s*[^)]*\bpublic\b[^)]*\)/i.test(clean) && /\btrue\b/i.test(clean.replace(/^[\s\S]*?values/i, ''));
-  } else {
-    setsPublicTrue = /\bpublic\b\s*=\s*true\b/i.test(clean);
+    const colM = clean.match(/insert\s+into\s+storage\.buckets\s*\(([^)]*)\)\s*values/i);
+    const valM = clean.match(/\bvalues\s*\(([\s\S]*)\)\s*(?:on\s+conflict[\s\S]*)?$/i);
+    let id = '(unnamed bucket)'; let isPublic = false;
+    let allowedMime: string[] | null = null; let fileSizeLimit: number | null = null;
+    if (colM && valM) {
+      const cols = colM[1].split(',').map((c) => c.trim().replace(/["`]/g, '').toLowerCase());
+      // First VALUES tuple only (drop any subsequent ),( tuples before splitting).
+      const firstTuple = splitTopLevel(valM[1].replace(/\)\s*,\s*\([\s\S]*$/, ''));
+      const get = (name: string): string | undefined => {
+        const idx = cols.indexOf(name);
+        return idx >= 0 && idx < firstTuple.length ? firstTuple[idx].trim() : undefined;
+      };
+      const idV = get('id') ?? get('name'); if (idV) id = idV.replace(/^'|'$/g, '');
+      const pubV = get('public'); isPublic = pubV ? /^true$/i.test(pubV.trim()) : false;
+      const mimeV = get('allowed_mime_types');
+      allowedMime = mimeV !== undefined ? parseMimeArray(mimeV) : null;
+      const sizeV = get('file_size_limit');
+      if (sizeV !== undefined && !/^null$/i.test(sizeV.trim())) {
+        const num = parseInt(sizeV.replace(/[^0-9]/g, ''), 10);
+        fileSizeLimit = Number.isFinite(num) ? num : null;
+      }
+    } else {
+      const sq = clean.match(/'([^']+)'/); if (sq) id = sq[1];
+      isPublic = /\bpublic\b/i.test(clean) && /\btrue\b/i.test(clean.replace(/^[\s\S]*?values/i, ''));
+    }
+    facts.buckets.push({ id, isPublic, allowedMime, fileSizeLimit });
+    if (isPublic) facts.publicBuckets.push(id);
+    return true;
   }
-  if (!setsPublicTrue) return true;
-  const sq = clean.match(/'([^']+)'/);
-  const dq = clean.match(/\$([A-Za-z_][A-Za-z0-9_]*)?\$([\s\S]*?)\$\1\$/);
-  const id = sq ? sq[1] : (dq ? dq[2] : null);
-  facts.publicBuckets.push(id || '(unnamed bucket)');
+
+  // UPDATE storage.buckets ... SET public = true  (legacy public detection only)
+  if (/\bpublic\b\s*=\s*true\b/i.test(clean)) {
+    const sq = clean.match(/'([^']+)'/);
+    facts.publicBuckets.push(sq ? sq[1] : '(unnamed bucket)');
+  }
   return true;
 }
 
@@ -462,6 +560,7 @@ function newFacts(): SqlFacts {
     policies: [], policyMap: new Map(), grants: [], defaultPrivileges: [], sawDefaultPrivileges: false, functions: [],
     publicationTables: new Set(), publicationDisplay: new Map(),
     publicBuckets: [], sawStorageBuckets: false, authUsersExposed: [],
+    dynamicSql: [], buckets: [],
     statementCount: 0, parsedCount: 0, fallbackCount: 0, unparsedSamples: [],
   };
 }
@@ -527,6 +626,7 @@ function fromAst(ast: any, clean: string, facts: SqlFacts): void {
         securityDefiner: /\bsecurity\s+definer\b/i.test(clean),
         hasSearchPath: /\bset\s+search_path\b/i.test(clean),
       });
+      scanDynamicSql(clean, name, facts);
       return;
     }
     default:

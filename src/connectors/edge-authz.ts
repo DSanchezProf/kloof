@@ -231,7 +231,27 @@ const META = {
   EF9: { id: 'EF-9', title: 'No user-supplied createUser/password', severity: 'high' as const, owasp: 'A07', ciGating: true },
   AUTH2: { id: 'AUTH-2', title: 'No local unverified JWT decode as authorization', severity: 'high' as const, owasp: 'A01', ciGating: true },
   AIINJ1: { id: 'AI-INJ-1', title: 'LLM in the data path with mutating authority (indirect prompt-injection exposure)', severity: 'high' as const, owasp: 'A04', ciGating: false },
+  EFSIG: { id: 'EF-SIG', title: 'Webhook signatures verified with a constant-time / library check', severity: 'high' as const, owasp: 'A08', ciGating: true },
 };
+
+// A function is a webhook receiver if it reads a provider signature header or uses an HMAC.
+const SIG_HEADER = /headers\.get\(\s*['"][^'"]*(signature|x-hub-signature|svix-signature|svix-id|webhook-signature|x-webhook-signature|x-signature|stripe-signature)[^'"]*['"]\s*\)/i;
+// Constant-time / library verification primitives — the SAFE ways to check a signature.
+function hasSafeSigVerify(src: string): boolean {
+  if (/constructevent(async)?\s*\(/i.test(src)) return true;               // Stripe
+  if (/verifywebhook\b|new\s+Webhook\s*\(|\.verify\s*\(/i.test(src)) return true; // svix / provider SDK
+  if (/\btimingsafeequal\b|\bconsteq\b/i.test(src)) return true;           // constant-time compare
+  if (/subtle\.verify\s*\(/i.test(src)) return true;                       // WebCrypto verify
+  return false;
+}
+// A naive, timing-UNSAFE equality compare of the signature value.
+function hasNaiveSigCompare(src: string): boolean {
+  // sig === expected  /  expected !== sig  /  sig.localeCompare / sig == expected
+  if (/[A-Za-z0-9_.]*(sig|signature|hmac|digest)[A-Za-z0-9_.]*\s*(===|!==|==|!=)/i.test(src)) return true;
+  if (/(===|!==|==|!=)\s*[A-Za-z0-9_.]*(sig|signature|hmac|digest)/i.test(src)) return true;
+  if (/\.localeCompare\s*\(/i.test(src) && SIG_HEADER.test(src)) return true;
+  return false;
+}
 
 // ---- AI-INJ-1 detectors: model + untrusted content + mutating authority in one function.
 // The precondition for indirect prompt injection with real impact: a function feeds content
@@ -443,6 +463,35 @@ function checkAiInjection(fns: FnInfo[]): CheckResult {
   };
 }
 
+// EF-SIG: a webhook receiver must verify the provider signature with a constant-time or
+// library check (Stripe constructEvent, svix verify, timingSafeEqual, WebCrypto subtle.verify)
+// — never a plain ===/== on the signature (timing side-channel) and never read-then-ignore.
+// This is the comparison-QUALITY lens; EF-8 only checks that a verify_jwt=false function has
+// SOME gate. N/A when no webhook receiver is present.
+function checkEfSig(fns: FnInfo[]): CheckResult {
+  const m = META.EFSIG;
+  const base = { ...m, tier: 'config' as const };
+  if (fns.length === 0) return { ...base, status: 'na', detail: 'static/heuristic: no edge functions found under supabase/functions' };
+  const webhookFns = fns.filter((f) => SIG_HEADER.test(f.src) || /createhmac|constructevent|verifywebhook/i.test(f.src));
+  if (webhookFns.length === 0) {
+    return { ...base, status: 'na', detail: 'static/heuristic: no webhook receiver (no signature header read / HMAC / constructEvent) found in edge functions' };
+  }
+  const offending: string[] = [];
+  let firstLoc = '';
+  for (const fn of webhookFns) {
+    if (hasSafeSigVerify(fn.src)) continue; // verified with a constant-time / library method
+    if (!firstLoc) firstLoc = locate(fn, SIG_HEADER) || locate(fn, /createhmac|constructevent/i) || `supabase/functions/${fn.name}/index.ts`;
+    const why = hasNaiveSigCompare(fn.src)
+      ? 'signature compared with ===/== (timing-unsafe; use timingSafeEqual or the provider verify())'
+      : 'signature header read but no constant-time / library verification found (read-then-ignore, or hand-rolled compare)';
+    offending.push(`${fn.name} [${why}]`);
+  }
+  if (offending.length === 0) {
+    return { ...base, status: 'pass', detail: `static/heuristic: all ${webhookFns.length} webhook receiver(s) verify the signature with a constant-time / library check (constructEvent/svix verify/timingSafeEqual/subtle.verify)` };
+  }
+  return { ...base, status: 'fail', location: firstLoc || undefined, detail: `static/heuristic: forgeable webhook — ${offending.join(', ')}`, evidence: offending };
+}
+
 // ---- result helpers -----------------------------------------------------------------
 
 function finalize(
@@ -491,6 +540,7 @@ export async function analyzeEdgeAuthz(dir: string): Promise<CheckResult[]> {
     checkEf7(fns, templates),
     checkEfCors(fns, templates),
     checkSecLog(fns),
+    checkEfSig(fns),
     checkAiInjection(fns),
   ];
 }

@@ -97,6 +97,39 @@ function checkScopedPolicies(f: SqlFacts): CheckResult {
   return { ...meta, status: 'fail', detail: `static (parsed) — REVIEW: policies with no identity/ownership predicate (confirm they are not effectively global): ${bad.join(', ')}`, evidence: bad };
 }
 
+// ST-2 — storage upload hardening. A bucket that accepts arbitrary MIME types (no
+// allowlist) or image/svg+xml can store an SVG carrying script/XML-entity payloads
+// (stored XSS / XXE), and a bucket with no file_size_limit invites decompression /
+// oversize-image resource exhaustion. Review-tier: a null allowlist may be unset OR just
+// unparseable, so the finding says "confirm", never hard-gates. N/A when storage unused.
+function checkStorageUpload(f: SqlFacts): CheckResult {
+  const meta = {
+    id: 'ST-2', title: 'Storage buckets constrain upload MIME type and size',
+    ciGating: false, tier: 'review' as const, severity: 'medium' as const,
+    owasp: 'A05', soc2: 'CC6.1',
+  };
+  if (!f.sawStorageBuckets || f.buckets.length === 0) {
+    return { ...meta, status: 'na', detail: 'static (parsed): no storage.buckets INSERT found — storage not in use (or buckets are dashboard-managed; set constraints there)' };
+  }
+  const SVG = /image\/svg\+xml|^\*\/\*$|^\*$/i;
+  const findings: string[] = [];
+  for (const b of f.buckets) {
+    const issues: string[] = [];
+    if (b.allowedMime === null) issues.push('no MIME allowlist detected (all types accepted, or not statically parseable — confirm)');
+    else if (b.allowedMime.some((m) => SVG.test(m.trim()))) issues.push(`allows ${b.allowedMime.filter((m) => SVG.test(m.trim())).join('/')} (SVG can carry script/XML-entity payloads — reject image/svg+xml)`);
+    if (b.fileSizeLimit === null) issues.push('no file_size_limit (decompression-bomb / oversize-image resource exhaustion)');
+    if (issues.length) findings.push(`${b.id} [${issues.join('; ')}]`);
+  }
+  if (findings.length === 0) {
+    return { ...meta, status: 'pass', detail: `static (parsed): all ${f.buckets.length} bucket(s) set a MIME allowlist (no SVG) and a file_size_limit` };
+  }
+  return {
+    ...meta, status: 'fail',
+    detail: `static (parsed) — REVIEW: upload constraints to confirm/tighten: ${findings.join(', ')}. Enforce the allowlist and size cap in the bucket config AND a storage.objects RLS check — a client-set Content-Type is not trustworthy.`,
+    evidence: findings,
+  };
+}
+
 export async function analyzePolicyStorage(dir: string): Promise<CheckResult[]> {
   let facts: SqlFacts | null;
   try {
@@ -105,5 +138,5 @@ export async function analyzePolicyStorage(dir: string): Promise<CheckResult[]> 
     return [];
   }
   if (!facts) return [];
-  return [checkStorage(facts), checkAnonWrite(facts), checkScopedPolicies(facts)];
+  return [checkStorage(facts), checkStorageUpload(facts), checkAnonWrite(facts), checkScopedPolicies(facts)];
 }
